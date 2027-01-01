@@ -1864,10 +1864,16 @@ class TestArtifactDeltaProjection:
         assert section.startswith(ARTIFACT_RENDER_HEADING)
         assert "`art_00000001`" in section and "`art_00000003`" in section
 
-    def test_compaction_dropping_an_update_recomputes_the_delta_from_surviving_messages(self):
+    @pytest.mark.parametrize("compact", [False, True], ids=["manual-removal", "summarizer"])
+    def test_compaction_dropping_an_update_recomputes_the_delta_from_surviving_messages(self, compact):
         a, b, c = (_delta_artifact_entry(f"art_0000000{i}") for i in (1, 2, 3))
-        model = RecordingFakeModel(responses=[AIMessage(content="ok")] * 4)
-        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState, checkpointer=InMemorySaver())
+        model = RecordingFakeModel(responses=[AIMessage(content="ok", id=f"reply-{i}") for i in range(4)])
+        middleware = [DurableContextMiddleware()]
+        if compact:
+            # Trigger on resume, with both stored updates before the cutoff.
+            summary = FakeToolCallingModel(responses=[AIMessage(content="compressed")])
+            middleware.append(DeerFlowSummarizationMiddleware(model=summary, trigger=("messages", 8), keep=("messages", 2), token_counter=len))
+        agent = create_agent(model=model, tools=[], middleware=middleware, state_schema=ThreadState, checkpointer=InMemorySaver())
         config = {"configurable": {"thread_id": "artifact-delta-compaction"}}
         agent.invoke({"messages": [HumanMessage(content="start")], "summary_text": "S0", "tool_artifacts": [a]}, config)
         agent.invoke({"messages": [HumanMessage(content="add b")], "tool_artifacts": [a, b]}, config)
@@ -1875,8 +1881,12 @@ class TestArtifactDeltaProjection:
         ab_update = next(
             message for message in agent.get_state(config).values["messages"] if message.additional_kwargs.get("durable_context_data") and "`art_00000002`" in str(message.content) and "`art_00000003`" not in str(message.content)
         )
-        agent.update_state(config, {"messages": [RemoveMessage(id=ab_update.id)]})
-        agent.invoke({"messages": [HumanMessage(content="resume")]}, config)
+        if not compact:
+            agent.update_state(config, {"messages": [RemoveMessage(id=ab_update.id)]})
+        result = agent.invoke({"messages": [HumanMessage(content="resume")]}, config)
+        if compact:
+            assert result["summary_text"] == "compressed"
+        assert all(message.id != ab_update.id for message in result["messages"])
 
         request = model.received[-1]
         sections = _durable_artifact_sections(request)
@@ -2333,3 +2343,205 @@ def test_non_mapping_response_metadata_is_treated_as_missing(with_valid_earlier)
     assert result["messages"][-1].content == "ok"
     stored = next(message for message in result["messages"] if isinstance(message, AIMessage) and message.content == "legacy")
     assert stored.response_metadata == ["legacy"]
+
+
+_BOOK_FAIR_PICKUP_CODE = "GARNET-742"
+_BOOK_FAIR_LOOKUP_QUERY = "What is the pickup code for order 40? Give only the code, or UNKNOWN if it isn't listed. Don't guess or use tools."
+
+
+def _book_fair_order_line(index: int, *, pickup: str | None = None) -> str:
+    code = pickup if pickup is not None else (_BOOK_FAIR_PICKUP_CODE if index == 40 else f"BOOK-{100 + index}")
+    return f"Order {index:02d}: pickup code {code}. Collect the prepaid books at the school library on Friday. Keep the receipt inside bag {index:02d} for the buyer."
+
+
+def _book_fair_summary(order_count: int = 64) -> str:
+    return "\n".join(_book_fair_order_line(index) for index in range(1, order_count + 1))
+
+
+def _model_input_text(messages) -> str:
+    return "\n".join(str(message.content) for message in messages)
+
+
+class TestSummaryRenderBudget:
+    """#10104: a long saved summary must still answer a lookup of an omitted middle line."""
+
+    def test_bound_text_omits_the_book_fair_middle_without_a_query(self):
+        summary = _book_fair_summary()
+        bounded = durable_context_module._bound_text(summary, durable_context_module._SUMMARY_RENDER_CHAR_BUDGET)
+
+        assert len(summary) > durable_context_module._SUMMARY_RENDER_CHAR_BUDGET
+        assert summary.find(_BOOK_FAIR_PICKUP_CODE) > 4000
+        assert "Order 01:" in bounded
+        assert "Order 64:" in bounded
+        assert _BOOK_FAIR_PICKUP_CODE not in bounded
+        assert "\n...\n" in bounded
+
+    def test_lookup_of_an_omitted_middle_order_reaches_the_model_with_tools_disabled(self):
+        summary = _book_fair_summary()
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")])
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState)
+
+        result = agent.invoke({"messages": [HumanMessage(content=_BOOK_FAIR_LOOKUP_QUERY)], "summary_text": summary})
+
+        visible = _model_input_text(model.received[-1])
+        assert result["summary_text"] == summary
+        assert "Order 01:" in visible
+        assert "Order 64:" in visible
+        assert _BOOK_FAIR_PICKUP_CODE in visible
+        snapshot = result["durable_context_snapshot"]["content"]
+        assert _BOOK_FAIR_PICKUP_CODE not in snapshot
+        assert "\n...\n" in snapshot
+
+    def test_short_summary_reaches_the_model_intact(self):
+        lines = [_book_fair_order_line(index) for index in range(1, 25)]
+        lines[11] = _book_fair_order_line(12, pickup=_BOOK_FAIR_PICKUP_CODE)
+        summary = "\n".join(lines)
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")])
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState)
+
+        agent.invoke({"messages": [HumanMessage(content="What is the pickup code for order 12?")], "summary_text": summary})
+
+        visible = _model_input_text(model.received[-1])
+        assert len(summary) < durable_context_module._SUMMARY_RENDER_CHAR_BUDGET
+        assert summary in visible
+        assert _BOOK_FAIR_PICKUP_CODE in visible
+
+    def test_unrelated_query_keeps_the_bounded_summary_and_omits_the_middle(self):
+        summary = _book_fair_summary()
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")])
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState)
+
+        agent.invoke({"messages": [HumanMessage(content="Thanks, continue.")], "summary_text": summary})
+
+        visible = _model_input_text(model.received[-1])
+        assert "Order 01:" in visible
+        assert "Order 64:" in visible
+        assert _BOOK_FAIR_PICKUP_CODE not in visible
+
+    def test_configured_render_budget_can_keep_the_full_summary(self):
+        summary = _book_fair_summary()
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")])
+        agent = create_agent(
+            model=model,
+            tools=[],
+            middleware=[DurableContextMiddleware(summary_render_char_budget=len(summary))],
+            state_schema=ThreadState,
+        )
+
+        result = agent.invoke({"messages": [HumanMessage(content="Thanks, continue.")], "summary_text": summary})
+
+        visible = _model_input_text(model.received[-1])
+        assert summary in visible
+        assert _BOOK_FAIR_PICKUP_CODE in result["durable_context_snapshot"]["content"]
+
+    def test_rescued_middle_line_is_redacted_and_html_escaped(self):
+        email = "buyer.forty@example.test"
+        pickup = f"{_BOOK_FAIR_PICKUP_CODE} <script>alert(1)</script> {email}"
+        lines = [_book_fair_order_line(index) for index in range(1, 65)]
+        lines[39] = _book_fair_order_line(40, pickup=pickup)
+        summary = "\n".join(lines)
+        policy = PiiRedactionConfig(enabled=True, token_secret="synthetic-redaction-test-key")
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")])
+        agent = create_agent(
+            model=model,
+            tools=[],
+            middleware=[DurableContextMiddleware(pii_redaction_config=policy)],
+            state_schema=ThreadState,
+        )
+
+        agent.invoke({"messages": [HumanMessage(content=_BOOK_FAIR_LOOKUP_QUERY)], "summary_text": summary})
+
+        visible = _model_input_text(model.received[-1])
+        assert _BOOK_FAIR_PICKUP_CODE in visible
+        assert email not in visible
+        assert redact_text(email, policy) in visible
+        assert "<script>alert(1)</script>" not in visible
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in visible
+        assert summary == "\n".join(lines)
+
+    def test_oversized_earlier_match_does_not_block_a_later_answer(self):
+        pickup_details = "Pickup details for order 40: " + ("note " * 420)
+        assert len(pickup_details) > durable_context_module._SUMMARY_QUERY_RESCUE_CHAR_BUDGET
+        lines = [_book_fair_order_line(index) for index in range(1, 65)]
+        lines.insert(39, pickup_details)
+        summary = "\n".join(lines)
+        bounded = durable_context_module._bound_text(summary, durable_context_module._SUMMARY_RENDER_CHAR_BUDGET)
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")])
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState)
+
+        agent.invoke({"messages": [HumanMessage(content=_BOOK_FAIR_LOOKUP_QUERY)], "summary_text": summary})
+
+        visible = _model_input_text(model.received[-1])
+        assert pickup_details not in bounded
+        assert _BOOK_FAIR_PICKUP_CODE not in bounded
+        assert _BOOK_FAIR_PICKUP_CODE in visible
+        assert pickup_details not in visible
+
+    @pytest.mark.parametrize("over_by", [0, 1])
+    def test_supplement_counts_the_newline_before_html_escaping(self, over_by):
+        lines = _book_fair_summary().splitlines()
+        prefix = "Order 40 notes: "
+        # Fill the raw budget exactly with the notes, separator and answer, or exceed it by one.
+        count = durable_context_module._SUMMARY_QUERY_RESCUE_CHAR_BUDGET - len(prefix) - 1 - len(lines[39]) + over_by
+        lines.insert(39, prefix + "&" * count)
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")])
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState)
+
+        agent.invoke({"messages": [HumanMessage(content=_BOOK_FAIR_LOOKUP_QUERY)], "summary_text": "\n".join(lines)})
+
+        visible = _model_input_text(model.received[-1])
+        assert prefix + "&amp;" * count in visible
+        assert (_BOOK_FAIR_PICKUP_CODE in visible) == (over_by == 0)
+
+    def test_alternating_lookups_do_not_reappend_the_base_summary(self):
+        summary = _book_fair_summary()
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")] * 4)
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState, checkpointer=InMemorySaver())
+        config = {"configurable": {"thread_id": "summary-lookup-supplement"}}
+        turns = [
+            "Thanks, continue.",
+            _BOOK_FAIR_LOOKUP_QUERY,
+            "Thanks again.",
+            "What is the pickup code for order 41? Give only the code, or UNKNOWN if it isn't listed.",
+        ]
+        durable_sizes = []
+        summary_heading_counts = []
+
+        first = agent.invoke({"messages": [HumanMessage(content=turns[0])], "summary_text": summary}, config)
+        snapshot = first["durable_context_snapshot"]
+        for query in turns[1:]:
+            visible = _model_input_text(model.received[-1])
+            durable_sizes.append(sum(len(str(message.content)) for message in model.received[-1] if message.additional_kwargs.get("durable_context_data")))
+            summary_heading_counts.append(visible.count(durable_context_module._SUMMARY_HEADING))
+            agent.invoke({"messages": [HumanMessage(content=query)]}, config)
+        visible = _model_input_text(model.received[-1])
+        durable_sizes.append(sum(len(str(message.content)) for message in model.received[-1] if message.additional_kwargs.get("durable_context_data")))
+        summary_heading_counts.append(visible.count(durable_context_module._SUMMARY_HEADING))
+
+        assert first["summary_text"] == summary
+        assert snapshot["content"].count(durable_context_module._SUMMARY_HEADING) == 1
+        assert _BOOK_FAIR_PICKUP_CODE not in snapshot["content"]
+        assert summary_heading_counts == [1, 1, 1, 1]
+        assert _BOOK_FAIR_PICKUP_CODE in _model_input_text(model.received[1])
+        assert "BOOK-141" in visible
+        for previous, current in zip(durable_sizes, durable_sizes[1:]):
+            assert current - previous < durable_context_module._SUMMARY_RENDER_CHAR_BUDGET
+        assert agent.get_state(config).values["durable_context_snapshot"] == snapshot
+        assert agent.get_state(config).values["summary_text"] == summary
+
+    @pytest.mark.asyncio
+    async def test_long_pasted_query_still_recovers_an_omitted_middle_line(self):
+        summary = _book_fair_summary()
+        pasted = " ".join(f"paste{index:05d}" for index in range(4000))
+        query = f"{pasted} {_BOOK_FAIR_LOOKUP_QUERY}"
+        assert len(query) > 33000
+        assert "40" in durable_context_module._query_needles(query)
+        model = RecordingFakeModel(responses=[AIMessage(content="ok")])
+        agent = create_agent(model=model, tools=[], middleware=[DurableContextMiddleware()], state_schema=ThreadState)
+
+        await agent.ainvoke({"messages": [HumanMessage(content=query)], "summary_text": summary})
+
+        visible = _model_input_text(model.received[-1])
+        assert _BOOK_FAIR_PICKUP_CODE in visible
+        assert "Order 01:" in visible
+        assert "Order 64:" in visible

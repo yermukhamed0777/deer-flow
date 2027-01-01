@@ -1901,7 +1901,8 @@ sandbox:
   # (default: {}). Built-in providers keep their existing top-level fields;
   # validated and bound once at startup (Gateway, DeerFlowClient, or unbound get_sandbox_provider()).
   # options: {}
-  # For AioSandboxProvider and VeFaaSSandboxProvider only: overlap likely
+  # For providers whose catalog capability declares `supports_prewarm`
+  # (currently the built-in `aio` and `vefaas` providers): overlap likely
   # sandbox work with the first model call. Disabled by default; ignored by
   # other providers.
   prewarm: false
@@ -2669,6 +2670,12 @@ summarization:
     - read
     - view
     - cat
+
+  # Maximum characters of the saved summary rendered into the model prompt.
+  # Longer summaries keep the start and end. When the current question names a
+  # line from the omitted middle, that line is restored as a separate supplement
+  # within a small extra budget so a lookup can succeed with tools disabled.
+  summary_render_char_budget: 6000
 
 # ============================================================================
 # Memory Configuration
